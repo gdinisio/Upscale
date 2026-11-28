@@ -45,10 +45,22 @@ struct SettingsView: View {
                             .foregroundColor(.secondary)
                     }
 
-                    Toggle("Sharpen after scaling", isOn: Binding(
+                    Toggle("Post-processing", isOn: Binding(
                         get: { appState.defaultOptions.applySharpen },
                         set: { appState.defaultOptions.applySharpen = $0 }
                     ))
+
+                    if appState.defaultOptions.applySharpen {
+                        Slider(value: Binding(
+                            get: { appState.defaultOptions.postProcessingIntensity },
+                            set: { appState.defaultOptions.postProcessingIntensity = $0 }
+                        ), in: 0.1...1.0) {
+                            Text("Post-processing intensity")
+                        }
+                        Text("Controls sharpening, contrast enhancement, and detail recovery strength.")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
 
                     Picker("AI quality mode", selection: Binding(
                         get: { appState.defaultOptions.aiQualityMode },

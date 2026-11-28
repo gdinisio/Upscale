@@ -66,11 +66,11 @@ struct UpscaleOptions: Equatable {
         var description: String {
             switch self {
             case .fast:
-                return "RealESRGAN single-pass upscale tuned for speed."
+                return "Single-pass upscale with basic sharpening. Fastest option."
             case .balanced:
-                return "BSRGAN restoration plus MMRealSRGAN upscale for cleaner detail."
+                return "Restoration + upscale with 4-view TTA, gradient-blended tiling, and multi-stage post-processing."
             case .ultra:
-                return "BSRGAN + MMRealSRGAN + RealESRGAN ensemble with multi-view inference."
+                return "Full 8-view TTA ensemble with denoising, local contrast enhancement, and maximum detail recovery."
             }
         }
     }
@@ -80,6 +80,7 @@ struct UpscaleOptions: Equatable {
     var outputQuality: Double = 0.92
     var applySharpen: Bool = true
     var aiQualityMode: AIQualityMode = .balanced
+    var postProcessingIntensity: Double = 0.7
 
     mutating func clampScale(minimum: Double = 1.0, maximum: Double = 6.0) {
         scale = Swift.max(minimum, Swift.min(scale, maximum))

@@ -14,6 +14,7 @@ struct UpscaleView: View {
     @StateObject private var viewModel: UpscaleViewModel
     @State private var showingFileImporter = false
     @State private var exportedURL: URL?
+    @State private var showingShareSheet = false
 
     @MainActor
     init() {
@@ -52,8 +53,53 @@ struct UpscaleView: View {
                 viewModel.errorMessage = error.localizedDescription
             }
         }
+        .sheet(isPresented: $showingShareSheet) {
+            if let exportedURL {
+                ShareSheetView(url: exportedURL)
+            }
+        }
     }
 }
+
+#if canImport(UIKit)
+private struct ShareSheetView: UIViewControllerRepresentable {
+    let url: URL
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: [url], applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}
+#elseif canImport(AppKit)
+private struct ShareSheetView: View {
+    let url: URL
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(spacing: 16) {
+            Text("Exported successfully")
+                .font(.headline)
+            Text(url.lastPathComponent)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            HStack(spacing: 12) {
+                Button("Reveal in Finder") {
+                    NSWorkspace.shared.activateFileViewerSelecting([url])
+                    dismiss()
+                }
+                ShareLink(item: url) {
+                    Label("Share", systemImage: "square.and.arrow.up")
+                }
+                Button("Done") {
+                    dismiss()
+                }
+            }
+        }
+        .padding(24)
+    }
+}
+#endif
 
 private extension UpscaleView {
     
@@ -188,7 +234,19 @@ private extension UpscaleView {
                 }
             }
 
-            Toggle("Sharpen after scaling", isOn: $viewModel.options.applySharpen)
+            Toggle("Post-processing", isOn: $viewModel.options.applySharpen)
+
+            if viewModel.options.applySharpen {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("Post-processing intensity")
+                        Spacer()
+                        Text(String(format: "%.0f%%", viewModel.options.postProcessingIntensity * 100))
+                            .foregroundStyle(.secondary)
+                    }
+                    Slider(value: $viewModel.options.postProcessingIntensity, in: 0.1...1.0)
+                }
+            }
         }
     }
 
@@ -208,22 +266,17 @@ private extension UpscaleView {
                 Task {
                     do {
                         exportedURL = try await viewModel.exportUpscaledImage()
+                        showingShareSheet = true
                     } catch {
                         viewModel.errorMessage = error.localizedDescription
                     }
                 }
             } label: {
-                Label("Export", systemImage: "square.and.arrow.up")
+                Label("Export & Share", systemImage: "square.and.arrow.up")
                     .frame(maxWidth: .infinity, alignment: .center)
             }
             .buttonStyle(.glass)
             .disabled(viewModel.upscaledImage == nil)
-
-            if let exportedURL {
-                ShareLink(item: exportedURL) {
-                    Label("Share last export", systemImage: "square.and.arrow.up.on.square")
-                }
-            }
         }
     }
 
@@ -295,11 +348,11 @@ private extension UpscaleView {
     var selectedAIPipelineLabel: String {
         switch viewModel.options.aiQualityMode {
         case .fast:
-            return "Pipeline: RealESRGAN upscale (single-view inference)"
+            return "Pipeline: Single-pass upscale"
         case .balanced:
-            return "Pipeline: BSRGAN restoration -> MMRealSRGAN upscale (multi-view inference)"
+            return "Pipeline: BSRGAN restore -> Upscale (4-view TTA, gradient tiling)"
         case .ultra:
-            return "Pipeline: BSRGAN restoration -> MMRealSRGAN + RealESRGAN ensemble (deep multi-view inference)"
+            return "Pipeline: BSRGAN restore -> Ensemble upscale (8-view TTA, gradient tiling)"
         }
     }
 

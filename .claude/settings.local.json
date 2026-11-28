@@ -2,7 +2,10 @@
   "permissions": {
     "allow": [
       "Bash(find:*)",
-      "WebFetch(domain:rockyshikoku.medium.com)"
+      "WebFetch(domain:rockyshikoku.medium.com)",
+      "Bash(xargs:*)",
+      "Bash(file:*)",
+      "Bash(cd:*)"
     ]
   }
 }

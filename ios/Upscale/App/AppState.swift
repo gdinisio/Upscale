@@ -29,6 +29,7 @@ final class AppState: ObservableObject {
         defaults.set(options.outputQuality, forKey: "defaultOutputQuality")
         defaults.set(options.applySharpen, forKey: "defaultApplySharpen")
         defaults.set(options.aiQualityMode.rawValue, forKey: "defaultAIQualityMode")
+        defaults.set(options.postProcessingIntensity, forKey: "defaultPostProcessingIntensity")
     }
 
     private static func loadDefaults() -> UpscaleOptions {
@@ -57,6 +58,11 @@ final class AppState: ObservableObject {
         if let rawQualityMode = defaults.string(forKey: "defaultAIQualityMode"),
            let qualityMode = UpscaleOptions.AIQualityMode(rawValue: rawQualityMode) {
             options.aiQualityMode = qualityMode
+        }
+
+        let storedPostProcessingIntensity = defaults.double(forKey: "defaultPostProcessingIntensity")
+        if storedPostProcessingIntensity > 0 {
+            options.postProcessingIntensity = min(max(storedPostProcessingIntensity, 0.0), 1.0)
         }
 
         return options

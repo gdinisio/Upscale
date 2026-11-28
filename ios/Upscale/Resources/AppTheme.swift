@@ -8,9 +8,13 @@
 import SwiftUI
 
 enum Theme {
-    static let accent = Color(.blue)
-    static let background = Color(.white)
-    static let title = Color(.black)
-    static let caption = Color(.sRGB, red: 100/255.0, green: 100/255.0, blue: 100/255.0, opacity: 1.0)
-    static let secondary = Color(.gray)
+    static let accent = Color.accentColor
+    #if canImport(UIKit)
+    static let background = Color(.systemBackground)
+    #else
+    static let background = Color(.windowBackgroundColor)
+    #endif
+    static let title = Color.primary
+    static let caption = Color.secondary
+    static let secondary = Color.secondary
 }

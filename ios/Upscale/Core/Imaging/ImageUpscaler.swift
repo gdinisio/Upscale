@@ -80,11 +80,14 @@ private enum InferenceAugmentation: CaseIterable {
     case flipHorizontal
     case flipVertical
     case rotate180
+    case rotate90
+    case rotate270
+    case rotate90FlipH
+    case rotate270FlipH
 }
 
 struct ImageUpscaler {
     private let videoToolboxTileOverlap = 32
-    private let coreMLTileOverlap = 24
 
     private let context: CIContext = {
         let options: [CIContextOption: Any] = [
@@ -92,6 +95,25 @@ struct ImageUpscaler {
         ]
         return CIContext(options: options)
     }()
+
+    private func coreMLTileOverlap(for qualityMode: UpscaleOptions.AIQualityMode) -> Int {
+        switch qualityMode {
+        case .fast: return 32
+        case .balanced: return 48
+        case .ultra: return 64
+        }
+    }
+
+    // MARK: - High-Precision Intermediate Rendering
+
+    private func createHighPrecisionCGImage(_ ciImage: CIImage, from rect: CGRect) throws -> CGImage {
+        guard let cgImage = context.createCGImage(ciImage, from: rect) else {
+            throw ImageUpscalerError.failedToProduceImage
+        }
+        return cgImage
+    }
+
+    // MARK: - Main Entry Point
 
     func upscale(_ cgImage: CGImage, options: UpscaleOptions) async throws -> UpscaleComputationResult {
         var currentImage = cgImage
@@ -109,7 +131,8 @@ struct ImageUpscaler {
                     requestedScale: remainingScale,
                     qualityMode: options.aiQualityMode
                 ) {
-                    currentImage = coreMLResult.image
+                    let originalForBrightness = currentImage
+                    currentImage = try normalizeBrightness(of: coreMLResult.image, toMatch: originalForBrightness)
                     remainingScale = coreMLResult.remainingScale
                     backends.append("Core ML \(coreMLResult.modelSummary)")
                     aiModelSummary = coreMLResult.modelSummary
@@ -159,8 +182,12 @@ struct ImageUpscaler {
         }
 
         if options.applySharpen {
-            currentImage = try applySharpen(to: currentImage)
-            backends.append("Sharpen")
+            currentImage = try applyPostProcessing(
+                to: currentImage,
+                qualityMode: options.aiQualityMode,
+                intensity: options.postProcessingIntensity
+            )
+            backends.append("Post-process")
         }
 
         if backends.isEmpty {
@@ -177,6 +204,62 @@ struct ImageUpscaler {
             aiInferencePassCount: aiInferencePassCount
         )
     }
+
+    // MARK: - Brightness Normalization
+
+    /// Matches the mean brightness of the upscaled output to the original input,
+    /// correcting for any brightness shift introduced by super-resolution models.
+    private func normalizeBrightness(of upscaled: CGImage, toMatch original: CGImage) throws -> CGImage {
+        let upscaledCI = CIImage(cgImage: upscaled)
+        let upscaledExtent = upscaledCI.extent
+        let originalCI = CIImage(cgImage: original)
+
+        // Use CIAreaAverage to compute mean color of each image
+        let upscaledAvg = upscaledCI.applyingFilter("CIAreaAverage", parameters: [
+            kCIInputExtentKey: CIVector(cgRect: upscaledExtent)
+        ])
+        let originalAvg = originalCI.applyingFilter("CIAreaAverage", parameters: [
+            kCIInputExtentKey: CIVector(cgRect: originalCI.extent)
+        ])
+
+        // Render 1x1 pixel averages
+        var upscaledPixel = [UInt8](repeating: 0, count: 4)
+        var originalPixel = [UInt8](repeating: 0, count: 4)
+        let onePixel = CGRect(x: 0, y: 0, width: 1, height: 1)
+
+        context.render(upscaledAvg, toBitmap: &upscaledPixel, rowBytes: 4, bounds: onePixel, format: .RGBA8, colorSpace: CGColorSpaceCreateDeviceRGB())
+        context.render(originalAvg, toBitmap: &originalPixel, rowBytes: 4, bounds: onePixel, format: .RGBA8, colorSpace: CGColorSpaceCreateDeviceRGB())
+
+        // Compute luminance from mean colors
+        let upscaledLum = 0.2126 * Double(upscaledPixel[0]) + 0.7152 * Double(upscaledPixel[1]) + 0.0722 * Double(upscaledPixel[2])
+        let originalLum = 0.2126 * Double(originalPixel[0]) + 0.7152 * Double(originalPixel[1]) + 0.0722 * Double(originalPixel[2])
+
+        guard upscaledLum > 2.0, originalLum > 2.0 else {
+            return upscaled // Too dark to correct meaningfully
+        }
+
+        let ratio = originalLum / upscaledLum
+
+        // Only correct if the shift is meaningful (>2%) but not extreme
+        guard abs(ratio - 1.0) > 0.02, ratio > 0.5, ratio < 2.0 else {
+            return upscaled
+        }
+
+        let corrected = upscaledCI.applyingFilter("CIColorMatrix", parameters: [
+            "inputRVector": CIVector(x: CGFloat(ratio), y: 0, z: 0, w: 0),
+            "inputGVector": CIVector(x: 0, y: CGFloat(ratio), z: 0, w: 0),
+            "inputBVector": CIVector(x: 0, y: 0, z: CGFloat(ratio), w: 0),
+            "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 1),
+            "inputBiasVector": CIVector(x: 0, y: 0, z: 0, w: 0)
+        ]).cropped(to: upscaledExtent)
+
+        guard let output = context.createCGImage(corrected, from: upscaledExtent) else {
+            return upscaled
+        }
+        return output
+    }
+
+    // MARK: - Lanczos Resampling
 
     private func lanczosUpscale(_ cgImage: CGImage, scale: Double) throws -> CGImage {
         try lanczosResample(cgImage, scaleX: scale, scaleY: scale)
@@ -196,18 +279,106 @@ struct ImageUpscaler {
 
         let output = scaleFilter.outputImage ?? input
         let extent = output.extent.integral
+        return try createHighPrecisionCGImage(output, from: extent)
+    }
+
+    // MARK: - Multi-Stage Post-Processing
+
+    private func applyPostProcessing(
+        to cgImage: CGImage,
+        qualityMode: UpscaleOptions.AIQualityMode,
+        intensity: Double
+    ) throws -> CGImage {
+        guard intensity > 0.01 else { return cgImage }
+        var current = cgImage
+
+        switch qualityMode {
+        case .fast:
+            current = try applyUnsharpMask(
+                to: current,
+                radius: 2.0 * Float(intensity),
+                amount: 0.5 * Float(intensity)
+            )
+        case .balanced:
+            current = try applyUnsharpMask(
+                to: current,
+                radius: 2.5 * Float(intensity),
+                amount: 0.6 * Float(intensity)
+            )
+            current = try applyFinalSharpen(
+                to: current,
+                sharpness: 0.5 * Float(intensity),
+                radius: 1.8
+            )
+        case .ultra:
+            current = try applyUnsharpMask(
+                to: current,
+                radius: 3.0 * Float(intensity),
+                amount: 0.5 * Float(intensity)
+            )
+            current = try applyLocalContrastEnhancement(to: current, boost: intensity)
+            current = try applyFinalSharpen(
+                to: current,
+                sharpness: 0.5 * Float(intensity),
+                radius: 1.8
+            )
+        }
+
+        return current
+    }
+
+    private func applyUnsharpMask(to cgImage: CGImage, radius: Float, amount: Float) throws -> CGImage {
+        let input = CIImage(cgImage: cgImage)
+        let unsharp = CIFilter.unsharpMask()
+        unsharp.inputImage = input
+        unsharp.radius = radius
+        unsharp.intensity = amount
+
+        let output = unsharp.outputImage ?? input
+        let extent = output.extent.integral
         guard let cgOutput = context.createCGImage(output, from: extent) else {
             throw ImageUpscalerError.failedToProduceImage
         }
         return cgOutput
     }
 
-    private func applySharpen(to cgImage: CGImage) throws -> CGImage {
+    private func applyLocalContrastEnhancement(to cgImage: CGImage, boost: Double) throws -> CGImage {
+        let input = CIImage(cgImage: cgImage)
+        let extent = input.extent
+
+        let blurred = input.applyingFilter("CIGaussianBlur", parameters: [
+            kCIInputRadiusKey: 40.0
+        ]).cropped(to: extent)
+
+        let detail = input.applyingFilter("CISubtractBlendMode", parameters: [
+            kCIInputBackgroundImageKey: blurred
+        ]).cropped(to: extent)
+
+        let boostFactor = CGFloat(1.0 + 0.3 * boost)
+        let boostedDetail = detail.applyingFilter("CIColorMatrix", parameters: [
+            "inputRVector": CIVector(x: boostFactor, y: 0, z: 0, w: 0),
+            "inputGVector": CIVector(x: 0, y: boostFactor, z: 0, w: 0),
+            "inputBVector": CIVector(x: 0, y: 0, z: boostFactor, w: 0),
+            "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 1),
+            "inputBiasVector": CIVector(x: 0, y: 0, z: 0, w: 0)
+        ]).cropped(to: extent)
+
+        let enhanced = boostedDetail.applyingFilter("CIAdditionCompositing", parameters: [
+            kCIInputBackgroundImageKey: blurred
+        ]).cropped(to: extent)
+
+        guard let output = context.createCGImage(enhanced, from: extent.integral) else {
+            throw ImageUpscalerError.failedToProduceImage
+        }
+        return output
+    }
+
+    private func applyFinalSharpen(to cgImage: CGImage, sharpness: Float, radius: Float) throws -> CGImage {
         let input = CIImage(cgImage: cgImage)
         let sharpen = CIFilter.sharpenLuminance()
         sharpen.inputImage = input
-        sharpen.sharpness = 0.35
-        sharpen.radius = 1.2
+        sharpen.sharpness = sharpness
+        sharpen.radius = radius
 
         let output = sharpen.outputImage ?? input
         let extent = output.extent.integral
@@ -216,6 +387,8 @@ struct ImageUpscaler {
         }
         return cgOutput
     }
+
+    // MARK: - CoreML Pipeline
 
     private func upscaleWithBundledCoreMLModel(
         _ cgImage: CGImage,
@@ -240,7 +413,8 @@ struct ImageUpscaler {
             let restorationPass = try runCoreMLPassWithAugmentations(
                 on: currentImage,
                 model: restorationModel,
-                augmentations: augmentations
+                augmentations: augmentations,
+                qualityMode: qualityMode
             )
             let restoreTargetWidth = currentImage.width
             let restoreTargetHeight = currentImage.height
@@ -261,7 +435,8 @@ struct ImageUpscaler {
             let primaryPass = try runCoreMLPassWithAugmentations(
                 on: currentImage,
                 model: strategy.primaryUpscaleModel,
-                augmentations: augmentations
+                augmentations: augmentations,
+                qualityMode: qualityMode
             )
             inferencePassCount += augmentations.count
 
@@ -270,7 +445,8 @@ struct ImageUpscaler {
                 let secondaryPass = try runCoreMLPassWithAugmentations(
                     on: currentImage,
                     model: secondaryModel,
-                    augmentations: augmentations
+                    augmentations: augmentations,
+                    qualityMode: qualityMode
                 )
                 inferencePassCount += augmentations.count
                 combinedPass = try mergeUpscalePassResults(primary: primaryPass, secondary: secondaryPass)
@@ -322,7 +498,13 @@ struct ImageUpscaler {
         )
     }
 
-    private func runCoreMLPass(on cgImage: CGImage, model: CoreMLModelDescriptor) throws -> CoreMLPassResult {
+    // MARK: - CoreML Inference
+
+    private func runCoreMLPass(
+        on cgImage: CGImage,
+        model: CoreMLModelDescriptor,
+        qualityMode: UpscaleOptions.AIQualityMode
+    ) throws -> CoreMLPassResult {
         let canRunFullImageDirectly: Bool
         if let fixedInput = model.preferredTileSize {
             canRunFullImageDirectly = Int(fixedInput.width) == cgImage.width && Int(fixedInput.height) == cgImage.height
@@ -342,8 +524,10 @@ struct ImageUpscaler {
             }
         }
 
-        return try runCoreMLPassWithTiling(on: cgImage, model: model)
+        return try runCoreMLPassWithTiling(on: cgImage, model: model, qualityMode: qualityMode)
     }
+
+    // MARK: - Strategy Selection
 
     private func selectCoreMLStrategy(
         for qualityMode: UpscaleOptions.AIQualityMode,
@@ -436,38 +620,44 @@ struct ImageUpscaler {
         return candidates.first
     }
 
+    // MARK: - Test-Time Augmentation
+
     private func augmentations(for qualityMode: UpscaleOptions.AIQualityMode) -> [InferenceAugmentation] {
         switch qualityMode {
         case .fast:
             return [.identity]
         case .balanced:
-            return [.identity, .flipHorizontal]
-        case .ultra:
             return [.identity, .flipHorizontal, .flipVertical, .rotate180]
+        case .ultra:
+            return InferenceAugmentation.allCases
         }
     }
 
     private func runCoreMLPassWithAugmentations(
         on cgImage: CGImage,
         model: CoreMLModelDescriptor,
-        augmentations: [InferenceAugmentation]
+        augmentations: [InferenceAugmentation],
+        qualityMode: UpscaleOptions.AIQualityMode
     ) throws -> CoreMLPassResult {
         guard augmentations.count > 1 else {
-            return try runCoreMLPass(on: cgImage, model: model)
+            return try runCoreMLPass(on: cgImage, model: model, qualityMode: qualityMode)
         }
 
         var outputs: [CGImage] = []
         var scalesX: [Double] = []
         var scalesY: [Double] = []
 
+        let inputWidth = cgImage.width
+        let inputHeight = cgImage.height
+
         for augmentation in augmentations {
-            let transformedInput = try applying(augmentation, to: cgImage)
-            let pass = try runCoreMLPass(on: transformedInput, model: model)
-            let restoredOutput = try applying(augmentation, to: pass.image)
+            let transformedInput = try applyAugmentation(augmentation, to: cgImage)
+            let pass = try runCoreMLPass(on: transformedInput, model: model, qualityMode: qualityMode)
+            let restoredOutput = try applyInverseAugmentation(augmentation, to: pass.image)
 
             outputs.append(restoredOutput)
-            scalesX.append(Double(restoredOutput.width) / Double(max(cgImage.width, 1)))
-            scalesY.append(Double(restoredOutput.height) / Double(max(cgImage.height, 1)))
+            scalesX.append(Double(restoredOutput.width) / Double(max(inputWidth, 1)))
+            scalesY.append(Double(restoredOutput.height) / Double(max(inputHeight, 1)))
         }
 
         let merged = try mergeAugmentedOutputs(outputs)
@@ -476,6 +666,8 @@ struct ImageUpscaler {
 
         return CoreMLPassResult(image: merged, scaleX: averageScaleX, scaleY: averageScaleY)
     }
+
+    // MARK: - Ensemble Blending
 
     private func mergeUpscalePassResults(
         primary: CoreMLPassResult,
@@ -554,32 +746,79 @@ struct ImageUpscaler {
         return output
     }
 
-    private func applying(_ augmentation: InferenceAugmentation, to cgImage: CGImage) throws -> CGImage {
+    // MARK: - Augmentation Transforms
+
+    private func applyAugmentation(_ augmentation: InferenceAugmentation, to cgImage: CGImage) throws -> CGImage {
         guard augmentation != .identity else { return cgImage }
 
         let width = CGFloat(cgImage.width)
         let height = CGFloat(cgImage.height)
-        let extent = CGRect(x: 0, y: 0, width: width, height: height)
         let input = CIImage(cgImage: cgImage)
 
-        let transform: CGAffineTransform
+        let transformed: CIImage
+        let outputExtent: CGRect
+
         switch augmentation {
         case .identity:
-            transform = .identity
+            return cgImage
         case .flipHorizontal:
-            transform = CGAffineTransform(a: -1, b: 0, c: 0, d: 1, tx: width, ty: 0)
+            let t = CGAffineTransform(a: -1, b: 0, c: 0, d: 1, tx: width, ty: 0)
+            transformed = input.transformed(by: t)
+            outputExtent = CGRect(x: 0, y: 0, width: width, height: height)
         case .flipVertical:
-            transform = CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: 0, ty: height)
+            let t = CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: 0, ty: height)
+            transformed = input.transformed(by: t)
+            outputExtent = CGRect(x: 0, y: 0, width: width, height: height)
         case .rotate180:
-            transform = CGAffineTransform(a: -1, b: 0, c: 0, d: -1, tx: width, ty: height)
+            let t = CGAffineTransform(a: -1, b: 0, c: 0, d: -1, tx: width, ty: height)
+            transformed = input.transformed(by: t)
+            outputExtent = CGRect(x: 0, y: 0, width: width, height: height)
+        case .rotate90:
+            let t = CGAffineTransform(a: 0, b: 1, c: -1, d: 0, tx: height, ty: 0)
+            transformed = input.transformed(by: t)
+            outputExtent = CGRect(x: 0, y: 0, width: height, height: width)
+        case .rotate270:
+            let t = CGAffineTransform(a: 0, b: -1, c: 1, d: 0, tx: 0, ty: width)
+            transformed = input.transformed(by: t)
+            outputExtent = CGRect(x: 0, y: 0, width: height, height: width)
+        case .rotate90FlipH:
+            let rotate = CGAffineTransform(a: 0, b: 1, c: -1, d: 0, tx: height, ty: 0)
+            let flip = CGAffineTransform(a: -1, b: 0, c: 0, d: 1, tx: height, ty: 0)
+            transformed = input.transformed(by: rotate).transformed(by: flip)
+            outputExtent = CGRect(x: 0, y: 0, width: height, height: width)
+        case .rotate270FlipH:
+            let rotate = CGAffineTransform(a: 0, b: -1, c: 1, d: 0, tx: 0, ty: width)
+            let flip = CGAffineTransform(a: -1, b: 0, c: 0, d: 1, tx: height, ty: 0)
+            transformed = input.transformed(by: rotate).transformed(by: flip)
+            outputExtent = CGRect(x: 0, y: 0, width: height, height: width)
         }
 
-        let transformed = input.transformed(by: transform).cropped(to: extent)
-        guard let output = context.createCGImage(transformed, from: extent) else {
-            throw ImageUpscalerError.failedToProduceImage
-        }
-        return output
+        let cropped = transformed.cropped(to: outputExtent)
+        return try createHighPrecisionCGImage(cropped, from: outputExtent)
     }
+
+    private func applyInverseAugmentation(_ augmentation: InferenceAugmentation, to cgImage: CGImage) throws -> CGImage {
+        switch augmentation {
+        case .identity:
+            return cgImage
+        case .flipHorizontal:
+            return try applyAugmentation(.flipHorizontal, to: cgImage)
+        case .flipVertical:
+            return try applyAugmentation(.flipVertical, to: cgImage)
+        case .rotate180:
+            return try applyAugmentation(.rotate180, to: cgImage)
+        case .rotate90:
+            return try applyAugmentation(.rotate270, to: cgImage)
+        case .rotate270:
+            return try applyAugmentation(.rotate90, to: cgImage)
+        case .rotate90FlipH:
+            return try applyAugmentation(.rotate90FlipH, to: cgImage)
+        case .rotate270FlipH:
+            return try applyAugmentation(.rotate270FlipH, to: cgImage)
+        }
+    }
+
+    // MARK: - TTA Merge (True Pixel Average)
 
     private func mergeAugmentedOutputs(_ images: [CGImage]) throws -> CGImage {
         guard let first = images.first else {
@@ -595,11 +834,11 @@ struct ImageUpscaler {
         var merged = CIImage(cgImage: first)
 
         for (index, image) in images.enumerated().dropFirst() {
-            let alignedImage: CGImage
+            let aligned: CGImage
             if image.width == targetWidth, image.height == targetHeight {
-                alignedImage = image
+                aligned = image
             } else {
-                alignedImage = try lanczosResample(
+                aligned = try lanczosResample(
                     image,
                     scaleX: Double(targetWidth) / Double(max(image.width, 1)),
                     scaleY: Double(targetHeight) / Double(max(image.height, 1))
@@ -608,7 +847,7 @@ struct ImageUpscaler {
 
             let blendFactor = Float(1.0 / Double(index + 1))
             let dissolve = CIFilter.dissolveTransition()
-            dissolve.inputImage = CIImage(cgImage: alignedImage)
+            dissolve.inputImage = CIImage(cgImage: aligned)
             dissolve.targetImage = merged
             dissolve.time = blendFactor
             merged = dissolve.outputImage ?? merged
@@ -620,7 +859,13 @@ struct ImageUpscaler {
         return output
     }
 
-    private func runCoreMLPassWithTiling(on cgImage: CGImage, model: CoreMLModelDescriptor) throws -> CoreMLPassResult {
+    // MARK: - Gradient-Blended Tile Stitching
+
+    private func runCoreMLPassWithTiling(
+        on cgImage: CGImage,
+        model: CoreMLModelDescriptor,
+        qualityMode: UpscaleOptions.AIQualityMode
+    ) throws -> CoreMLPassResult {
         let preferredTileWidth = Int(model.preferredTileSize?.width ?? 768)
         let preferredTileHeight = Int(model.preferredTileSize?.height ?? 768)
         let hasFixedInputSize = model.preferredTileSize != nil
@@ -642,7 +887,7 @@ struct ImageUpscaler {
             return base.clampedToExtent().cropped(to: sourceRect)
         }()
 
-        let overlap = min(coreMLTileOverlap, max(0, min(tileWidth, tileHeight) / 4))
+        let overlap = min(coreMLTileOverlap(for: qualityMode), max(0, min(tileWidth, tileHeight) / 4))
         let stepX = max(1, tileWidth - overlap)
         let stepY = max(1, tileHeight - overlap)
 
@@ -656,14 +901,14 @@ struct ImageUpscaler {
 
         for y in yOrigins {
             for x in xOrigins {
-                let sourceRect = CGRect(
+                let tileSourceRect = CGRect(
                     x: x,
                     y: y,
                     width: min(tileWidth, workingWidth - x),
                     height: min(tileHeight, workingHeight - y)
                 )
 
-                guard let tileCG = context.createCGImage(source, from: sourceRect) else {
+                guard let tileCG = context.createCGImage(source, from: tileSourceRect) else {
                     throw ImageUpscalerError.failedToProduceImage
                 }
 
@@ -681,7 +926,7 @@ struct ImageUpscaler {
                         width: Double(workingWidth) * tileScaleX,
                         height: Double(workingHeight) * tileScaleY
                     )
-                    stitchedImage = CIImage(color: .clear).cropped(to: outputRect)
+                    stitchedImage = CIImage(color: CIColor(red: 0, green: 0, blue: 0, alpha: 1)).cropped(to: outputRect)
                 }
 
                 guard let scaleX = inferredScaleX,
@@ -690,40 +935,47 @@ struct ImageUpscaler {
                     throw ImageUpscalerError.failedToProduceImage
                 }
 
-                let trimLeft = x == 0 ? 0 : overlap / 2
-                let trimBottom = y == 0 ? 0 : overlap / 2
-                let trimRight = (x + Int(sourceRect.width)) >= workingWidth ? 0 : overlap / 2
-                let trimTop = (y + Int(sourceRect.height)) >= workingHeight ? 0 : overlap / 2
+                let isLeftEdge = x == 0
+                let isBottomEdge = y == 0
+                let isRightEdge = (x + Int(tileSourceRect.width)) >= workingWidth
+                let isTopEdge = (y + Int(tileSourceRect.height)) >= workingHeight
 
-                let trimLeftOutput = Int(round(Double(trimLeft) * scaleX))
-                let trimBottomOutput = Int(round(Double(trimBottom) * scaleY))
-                let trimRightOutput = Int(round(Double(trimRight) * scaleX))
-                let trimTopOutput = Int(round(Double(trimTop) * scaleY))
+                let overlapLeft = isLeftEdge ? 0 : overlap
+                let overlapBottom = isBottomEdge ? 0 : overlap
+                let overlapRight = isRightEdge ? 0 : overlap
+                let overlapTop = isTopEdge ? 0 : overlap
 
-                let cropRect = CGRect(
-                    x: trimLeftOutput,
-                    y: trimBottomOutput,
-                    width: max(1, tileOutput.width - trimLeftOutput - trimRightOutput),
-                    height: max(1, tileOutput.height - trimBottomOutput - trimTopOutput)
+                let outputTileWidth = tileOutput.width
+                let outputTileHeight = tileOutput.height
+
+                let tileCI = CIImage(cgImage: tileOutput)
+
+                let placeX = Double(x) * scaleX
+                let placeY = Double(y) * scaleY
+
+                let positionedTile = tileCI.transformed(
+                    by: CGAffineTransform(translationX: placeX, y: placeY)
                 )
 
-                let placeRect = CGRect(
-                    x: CGFloat(Double(x + trimLeft) * scaleX),
-                    y: CGFloat(Double(y + trimBottom) * scaleY),
-                    width: cropRect.width,
-                    height: cropRect.height
+                let mask = gradientAlphaMask(
+                    tileWidth: outputTileWidth,
+                    tileHeight: outputTileHeight,
+                    overlapLeft: Int(Double(overlapLeft) * scaleX),
+                    overlapRight: Int(Double(overlapRight) * scaleX),
+                    overlapBottom: Int(Double(overlapBottom) * scaleY),
+                    overlapTop: Int(Double(overlapTop) * scaleY)
+                )
+                let positionedMask = mask.transformed(
+                    by: CGAffineTransform(translationX: placeX, y: placeY)
                 )
 
-                let trimmedTile = CIImage(cgImage: tileOutput)
-                    .cropped(to: cropRect)
-                    .transformed(
-                        by: CGAffineTransform(
-                            translationX: placeRect.origin.x - cropRect.origin.x,
-                            y: placeRect.origin.y - cropRect.origin.y
-                        )
-                    )
+                let blendFilter = CIFilter.blendWithMask()
+                blendFilter.inputImage = positionedTile
+                blendFilter.backgroundImage = currentStitched
+                blendFilter.maskImage = positionedMask
 
-                stitchedImage = trimmedTile.composited(over: currentStitched)
+                stitchedImage = (blendFilter.outputImage ?? positionedTile.composited(over: currentStitched))
+                    .cropped(to: outputRect)
             }
         }
 
@@ -750,6 +1002,74 @@ struct ImageUpscaler {
 
         return CoreMLPassResult(image: output, scaleX: scaleX, scaleY: scaleY)
     }
+
+    private func gradientAlphaMask(
+        tileWidth: Int,
+        tileHeight: Int,
+        overlapLeft: Int,
+        overlapRight: Int,
+        overlapBottom: Int,
+        overlapTop: Int
+    ) -> CIImage {
+        let extent = CGRect(x: 0, y: 0, width: tileWidth, height: tileHeight)
+        var mask = CIImage(color: .white).cropped(to: extent)
+
+        if overlapLeft > 0 {
+            let gradient = CIFilter.linearGradient()
+            gradient.point0 = CGPoint(x: 0, y: 0)
+            gradient.point1 = CGPoint(x: overlapLeft, y: 0)
+            gradient.color0 = CIColor(red: 0, green: 0, blue: 0, alpha: 1)
+            gradient.color1 = CIColor(red: 1, green: 1, blue: 1, alpha: 1)
+            if let g = gradient.outputImage?.cropped(to: extent) {
+                mask = mask.applyingFilter("CIMultiplyCompositing", parameters: [
+                    kCIInputBackgroundImageKey: g
+                ])
+            }
+        }
+
+        if overlapRight > 0 {
+            let gradient = CIFilter.linearGradient()
+            gradient.point0 = CGPoint(x: tileWidth - overlapRight, y: 0)
+            gradient.point1 = CGPoint(x: tileWidth, y: 0)
+            gradient.color0 = CIColor(red: 1, green: 1, blue: 1, alpha: 1)
+            gradient.color1 = CIColor(red: 0, green: 0, blue: 0, alpha: 1)
+            if let g = gradient.outputImage?.cropped(to: extent) {
+                mask = mask.applyingFilter("CIMultiplyCompositing", parameters: [
+                    kCIInputBackgroundImageKey: g
+                ])
+            }
+        }
+
+        if overlapBottom > 0 {
+            let gradient = CIFilter.linearGradient()
+            gradient.point0 = CGPoint(x: 0, y: 0)
+            gradient.point1 = CGPoint(x: 0, y: overlapBottom)
+            gradient.color0 = CIColor(red: 0, green: 0, blue: 0, alpha: 1)
+            gradient.color1 = CIColor(red: 1, green: 1, blue: 1, alpha: 1)
+            if let g = gradient.outputImage?.cropped(to: extent) {
+                mask = mask.applyingFilter("CIMultiplyCompositing", parameters: [
+                    kCIInputBackgroundImageKey: g
+                ])
+            }
+        }
+
+        if overlapTop > 0 {
+            let gradient = CIFilter.linearGradient()
+            gradient.point0 = CGPoint(x: 0, y: tileHeight - overlapTop)
+            gradient.point1 = CGPoint(x: 0, y: tileHeight)
+            gradient.color0 = CIColor(red: 1, green: 1, blue: 1, alpha: 1)
+            gradient.color1 = CIColor(red: 0, green: 0, blue: 0, alpha: 1)
+            if let g = gradient.outputImage?.cropped(to: extent) {
+                mask = mask.applyingFilter("CIMultiplyCompositing", parameters: [
+                    kCIInputBackgroundImageKey: g
+                ])
+            }
+        }
+
+        return mask.cropped(to: extent)
+    }
+
+    // MARK: - CoreML Model Execution
 
     private func runCoreMLModel(_ model: VNCoreMLModel, on cgImage: CGImage) throws -> CGImage {
         let request = VNCoreMLRequest(model: model)
@@ -782,13 +1102,10 @@ struct ImageUpscaler {
             width: CVPixelBufferGetWidth(pixelBuffer),
             height: CVPixelBufferGetHeight(pixelBuffer)
         )
-
-        guard let cgImage = context.createCGImage(image, from: rect) else {
-            throw ImageUpscalerError.failedToProduceImage
-        }
-
-        return cgImage
+        return try createHighPrecisionCGImage(image, from: rect)
     }
+
+    // MARK: - Model Loading
 
     private func loadBundledCoreMLModels() throws -> [CoreMLModelDescriptor] {
         var descriptors: [CoreMLModelDescriptor] = []
@@ -935,6 +1252,8 @@ struct ImageUpscaler {
 
         return origins
     }
+
+    // MARK: - VideoToolbox Super Resolution
 
     #if canImport(VideoToolbox) && !targetEnvironment(simulator)
     @available(macOS 26.0, iOS 26.0, *)
